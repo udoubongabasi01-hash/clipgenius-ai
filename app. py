@@ -1,0 +1,188 @@
+
+import streamlit as st
+import subprocess
+import tempfile
+from pathlib import Path
+from faster_whisper import WhisperModel
+
+st.set_page_config(page_title="ClipGenius AI", page_icon="🎬")
+
+st.title("🎬 ClipGenius AI")
+st.write("Automatically turn long videos into short videos.")
+
+video = st.file_uploader(
+    "Upload your video",
+    type=["mp4", "mov", "mkv", "webm"]
+)
+
+number = st.slider("How many clips?", 1, 6, 3)
+length = st.slider("Clip length (seconds)", 15, 60, 30)
+
+def run(command):
+    result = subprocess.run(
+        command, capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        raise Exception(result.stderr[-2000:])
+    return result.stdout.strip()
+
+def time_srt(seconds):
+    ms = int(seconds * 1000)
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+def process_video(data, filename):
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        source = folder / ("input" + Path(filename).suffix)
+        source.write_bytes(data)
+
+        duration = float(run([
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "csv=p=0", str(source)
+        ]))
+
+        st.info("Loading free Whisper speech recognition model...")
+        model = WhisperModel(
+            "tiny",
+            device="cpu",
+            compute_type="int8"
+        )
+
+        st.info("Listening to your video and creating subtitles...")
+        segments, info = model.transcribe(
+            str(source),
+            vad_filter=True,
+            word_timestamps=False
+        )
+        transcript = list(segments)
+
+        if not transcript:
+            raise Exception("No speech was detected in this video.")
+
+        # Score short windows using speech density and sentence endings.
+        candidates = []
+        step = max(5, length // 3)
+
+        for start in range(0, max(1, int(duration - length + 1)), step):
+            end = min(duration, start + length)
+            parts = [
+                s for s in transcript
+                if s.start < end and s.end > start
+            ]
+
+            words = sum(len(s.text.split()) for s in parts)
+            speech = sum(
+                max(0, min(s.end, end) - max(s.start, start))
+                for s in parts
+            )
+            punctuation = sum(
+                s.text.strip().endswith((".", "!", "?"))
+                for s in parts
+            )
+
+            score = words + (speech * 2) + (punctuation * 3)
+
+            if words >= 5:
+                candidates.append((score, start, end))
+
+        candidates.sort(reverse=True)
+        selected = []
+
+        for score, start, end in candidates:
+            if all(
+                end <= old_start or start >= old_end
+                for _, old_start, old_end in selected
+            ):
+                selected.append((score, start, end))
+            if len(selected) == number:
+                break
+
+        if not selected:
+            raise Exception("Could not find enough speech-rich sections.")
+
+        outputs = []
+
+        for index, (score, start, end) in enumerate(selected, 1):
+            captions = []
+
+            for s in transcript:
+                if s.start < end and s.end > start:
+                    a = max(0, s.start - start)
+                    b = min(end, s.end) - start
+                    if b > a:
+                        captions.extend([
+                            str(len(captions) // 4 + 1),
+                            f"{time_srt(a)} --> {time_srt(b)}",
+                            s.text.strip(),
+                            ""
+                        ])
+
+            subtitle = folder / f"clip{index}.srt"
+            subtitle.write_text(
+                "\n".join(captions), encoding="utf-8"
+            )
+
+            output = folder / f"clip{index}.mp4"
+
+            filter_text = (
+                "scale=1080:1920:force_original_aspect_ratio=increase,"
+                "crop=1080:1920,"
+                f"subtitles={subtitle}:"
+                "force_style='FontSize=22,"
+                "PrimaryColour=&H00FFFFFF,"
+                "OutlineColour=&H00000000,"
+                "BorderStyle=1,Outline=3,Alignment=2,MarginV=90'"
+            )
+
+            run([
+                "ffmpeg", "-y",
+                "-ss", str(start),
+                "-i", str(source),
+                "-t", str(end - start),
+                "-vf", filter_text,
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-c:a", "aac",
+                "-movflags", "+faststart",
+                str(output)
+            ])
+
+            outputs.append({
+                "name": f"Clip {index}",
+                "data": output.read_bytes()
+            })
+
+        return outputs
+
+if video:
+    st.video(video)
+
+    if st.button("✨ Generate my clips", type="primary"):
+        try:
+            with st.spinner(
+                "AI is analysing your video. Please wait..."
+            ):
+                clips = process_video(
+                    video.getvalue(), video.name
+                )
+
+            st.success(f"Created {len(clips)} clips!")
+
+            for clip in clips:
+                st.subheader(clip["name"])
+                st.video(clip["data"])
+                st.download_button(
+                    "Download " + clip["name"],
+                    clip["data"],
+                    file_name=clip["name"].lower().replace(" ", "_") + ".mp4",
+                    mime="video/mp4"
+                )
+
+        except Exception as error:
+            st.error(str(error))
+
+st.caption("ClipGenius AI | Free open-source prototype")
